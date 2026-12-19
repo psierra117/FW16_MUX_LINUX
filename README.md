@@ -18,16 +18,26 @@ Switch". On Linux, amdgpu and vga_switcheroo cannot do it yet.
 - Framework Laptop 16 with the Radeon RX 7700S graphics module (PCI `1002:7480`)
 - `amdgpu` driver for both GPUs, systemd, Python 3
 - GNOME on Wayland with GDM. The dGPU is made Mutter's primary GPU through the udev
-  tag `mutter-device-preferred-primary`. Other compositors and display managers are untested.
+  tag `mutter-device-preferred-primary`. KDE Plasma and other desktops are not supported yet.
 - **Kernel lockdown must be off** (see [Secure Boot and kernel lockdown](#secure-boot-and-kernel-lockdown)).
   `/sys/kernel/security/lockdown` must read `[none]`.
 - For the tray app: GTK 3, PyGObject, `libayatana-appindicator` or `libappindicator-gtk3`,
   and on GNOME the *AppIndicator and KStatusNotifierItem Support* extension.
 
+## Compatibility
+
+| Setup | Status |
+|---|---|
+| FW16 1st gen (Ryzen 7040) + RX 7700S, GNOME/GDM | **works** (tested) |
+| FW16 1st gen + RX 7700S, KDE Plasma (KWin/SDDM) | **not supported yet.** The switch itself would run, but KWin ignores Mutter's udev tag and needs its own primary-GPU setup (`KWIN_DRM_DEVICES`). Untested. |
+| FW16 2nd gen (Ryzen AI 300) + RX 7700S | untested. The EC firmware differs; the tool checks the EC signature and the module-present bit and refuses if they don't match. |
+| Any FW16 + RTX 5070 module | **not supported.** The tool only acts on the RX 7700S and leaves the panel on the iGPU otherwise. The 2nd-gen platform offers NVIDIA-only, hybrid and Advanced Optimus modes in the firmware setup. |
+| No graphics module / expansion bay shell | the tool does nothing |
+
 ## Install
 
 ```sh
-git clone <repo-url> && cd fw16-mux
+git clone https://github.com/psierra117/FW16_MUX_LINUX.git && cd FW16_MUX_LINUX
 sudo ./fw16-mux install
 ```
 
