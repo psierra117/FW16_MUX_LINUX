@@ -155,7 +155,7 @@ class Tray:
 
     def switch_now(self, want):
         if not self.ask(f"Switch the panel to the {NAMES[want]}?",
-                        "Your GNOME session will END: save your work first, all open apps are closed.\n\n"
+                        "Your desktop session will END: save your work first, all open apps are closed.\n\n"
                         "The panel stays BLACK for 10-20 seconds. Do not press any key and do NOT press "
                         "the power button (it shuts the laptop down).\n\n"
                         + (f"Then log in again within {mux.CONFIRM_TIMEOUT // 60} minutes. Otherwise the laptop "

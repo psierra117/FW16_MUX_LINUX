@@ -7,7 +7,9 @@ and the dGPU (Radeon RX 7700S graphics module).
 Method: turn the panel off on the iGPU, unbind the dGPU from amdgpu, flip the MUX through the EC
 (byte 0x150 of the EC shared memory = I/O port 0xF50, the same thing ACPI \\_SB.MUX1.DMCF does),
 bind the dGPU again; amdgpu then detects the panel as it does at boot.
-Mutter/GDM takes the dGPU as primary GPU (udev tag mutter-device-preferred-primary).
+GNOME: Mutter/GDM takes the dGPU as primary GPU (udev tag mutter-device-preferred-primary).
+KDE Plasma (EXPERIMENTAL, untested): KWin gets KWIN_DRM_DEVICES=<dGPU card>:<iGPU card> through
+/run/environment.d and a drop-in for plasma-kwin_wayland.service.
 
 The choice is stored in /var/lib/fw16-mux/target and re-applied at every boot before GDM starts
 (the EC itself resets the MUX to the iGPU on every reboot or power-off).
@@ -27,10 +29,11 @@ Usage (everything except status needs root):
   fw16-mux set igpu|dgpu --boot    only store the choice, applies from the next boot
   fw16-mux ok                      the picture is fine (confirms a dGPU switch)
   fw16-mux install | uninstall     install/remove the boot service (and the tray app, if present)
+  fw16-mux report                  diagnostics for bug reports (run with sudo, check before posting)
 Internal: boot (fw16-mux.service), confirm-wait (fw16-mux-confirm.service), _switch (systemd-run)
 Log: /var/log/fw16-mux.log and journalctl -u fw16-mux -u fw16-mux-confirm -u fw16-mux-switch
 """
-import os, sys, time, subprocess, glob, signal, shutil
+import os, sys, time, subprocess, glob, signal, shutil, re
 
 PORT_ID, PORT_CTL = 0xE20, 0xF50
 SET_APU, SET_GPU, GPU_MUX, GPU_PRESENT = 0x01, 0x02, 0x04, 0x08
@@ -41,6 +44,8 @@ TARGET, PENDING, LASTMSG = f"{STATE}/target", f"{STATE}/pending", f"{STATE}/last
 RUN = "/run/fw16-mux"
 DEADLINE, OKFILE = f"{RUN}/deadline", f"{RUN}/ok"
 UDEV_RULE = "/run/udev/rules.d/61-fw16-mux.rules"
+KWIN_ENV = "/run/environment.d/61-fw16-mux.conf"                                  # KDE, experimental
+KWIN_DROPIN = "/run/systemd/user/plasma-kwin_wayland.service.d/61-fw16-mux.conf"  # KDE, experimental
 LOG = "/var/log/fw16-mux.log"
 PREFIX = "/usr/local"
 BIN = f"{PREFIX}/bin/fw16-mux"
@@ -305,6 +310,49 @@ def remove_udev_rule():
         udev_reload()
 
 
+def have_kwin():
+    return any(os.path.exists(f"{d}/kwin_wayland") for d in ("/usr/bin", "/usr/local/bin", "/bin"))
+
+
+def write_kwin_hint(igpu, dgpu):
+    """KDE (experimental): KWin uses the first device of KWIN_DRM_DEVICES as primary GPU.
+    The card numbers change with every bind, so this is written after the dGPU is bound.
+    The iGPU stays in the list: the USB-C ports of the mainboard and the expansion cards hang on it."""
+    if not have_kwin():
+        return
+    dcard, icard = drm_card(dgpu), drm_card(igpu)
+    if not dcard:
+        L("   KWin hint: dGPU has no card node, skipped")
+        return
+    devs = ":".join(f"/dev/dri/{c}" for c in (dcard, icard) if c)
+    for path, text in ((KWIN_ENV, f"KWIN_DRM_DEVICES={devs}\n"),
+                       (KWIN_DROPIN, f"[Service]\nEnvironment=KWIN_DRM_DEVICES={devs}\n")):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        wfile(path, f"# written by fw16-mux (experimental KDE support): panel on the RX 7700S\n{text}")
+    L(f"   KWin hint: KWIN_DRM_DEVICES={devs}")
+
+
+def remove_kwin_hint():
+    for path in (KWIN_ENV, KWIN_DROPIN):
+        unlink(path)
+
+
+def set_primary(igpu, dgpu):
+    write_udev_rule(dgpu)
+    write_kwin_hint(igpu, dgpu)
+
+
+def clear_primary():
+    remove_udev_rule()
+    remove_kwin_hint()
+
+
+def display_manager():
+    """Name of the display manager unit, e.g. gdm or sddm ('' if unknown)."""
+    t = os.path.realpath("/etc/systemd/system/display-manager.service")
+    return os.path.basename(t).removesuffix(".service") if os.path.exists(t) else ""
+
+
 def wait_free(pci, sec=15):
     h = {}
     for _ in range(sec * 2):
@@ -357,6 +405,7 @@ def to_dgpu(fd, igpu, dgpu):
     if not edp_connected(dgpu):
         raise RuntimeError("the dGPU does not detect the panel")
     sh("udevadm", "settle", "-t", "10", check=False)
+    write_kwin_hint(igpu, dgpu)                      # after bind: needs the new card numbers
 
 
 def link_failed(pci, since):
@@ -472,7 +521,7 @@ def to_igpu(fd, igpu, dgpu, rebind=True):
     except Exception as e:
         L(f"   MUX back FAILED: {e}")
         ok = False
-    remove_udev_rule()
+    clear_primary()
     if not igpu_panel_on(igpu):
         ok = False
     if rebind:
@@ -570,6 +619,10 @@ def cmd_status():
     print(f"iGPU {igpu}: {edp_info(edp_of(igpu)) if igpu else '-'}")
     print(f"dGPU {dgpu or '-'}: {edp_info(edp_of(dgpu)) if dgpu else 'no RX 7700S'}")
     print(f"Primary for Mutter: {'dGPU (udev rule active)' if os.path.exists(UDEV_RULE) else 'iGPU (default)'}")
+    if have_kwin():
+        hint = next((x for x in rfile(KWIN_ENV).splitlines() if x.startswith("KWIN_DRM_DEVICES=")), "")
+        print(f"Primary for KWin:   {hint or 'iGPU (default)'}   (KDE support is experimental)")
+    print(f"Display manager:    {display_manager() or 'unknown'}")
     for u in ("fw16-mux.service", "fw16-mux-confirm.service"):
         st = subprocess.run(["systemctl", "is-enabled", u], capture_output=True, text=True).stdout.strip()
         print(f"{u}: {st or 'not installed'}")
@@ -594,7 +647,7 @@ def cmd_set(want, boot_only):
     if on_dgpu == (want == "dgpu") and (want == "igpu" or edp_connected(dgpu)):
         print(f"The panel is already on the {want}.")
         return
-    print("The GNOME session will end. The panel is then BLACK for 10-20 s, this is normal:\n"
+    print("The desktop session will end. The panel is then BLACK for 10-20 s, this is normal:\n"
           "please do not press anything (the power button shuts the machine down).\n"
           "After the switch the login screen appears:\n"
           f"please log in within {CONFIRM_TIMEOUT // 60} minutes (or run 'sudo fw16-mux ok'),\n"
@@ -632,7 +685,7 @@ def cmd_switch(want):
                     wfile(f"{iedp}/status", "off")
                 except OSError as e:
                     L(f"   {iedp}/status <- off: {e} (continuing)")
-        L("stopping GDM")
+        L(f"stopping the display manager ({display_manager() or '?'})")
         sh("systemctl", "stop", "display-manager")
         stopped.append("display-manager.service")
         for svc in GPU_SERVICES:
@@ -658,12 +711,12 @@ def cmd_switch(want):
             wfile("/proc/sys/kernel/printk", printk.split()[0])
         except OSError:
             pass
-        mono = int(time.monotonic() * 1e6)           # before GDM starts: a quick login must count
-        if "display-manager.service" in stopped:     # GDM first: login screen as early as possible
-            L("starting GDM")
+        mono = int(time.monotonic() * 1e6)           # before the DM starts: a quick login must count
+        if "display-manager.service" in stopped:     # DM first: login screen as early as possible
+            L("starting the display manager")
             sh("systemctl", "start", "display-manager", check=False)
         if result == "igpu":
-            rebind_dgpu(dgpu)                        # mutter picks up the dGPU via hotplug
+            rebind_dgpu(dgpu)                        # the compositor picks up the dGPU via hotplug
         for svc in reversed(stopped):
             if svc != "display-manager.service":
                 sh("systemctl", "start", svc, check=False)
@@ -701,7 +754,7 @@ def cmd_boot():
     try:
         fd = open_ec(want == "dgpu")
     except (OSError, RuntimeError) as e:
-        remove_udev_rule()
+        clear_primary()
         if want == "dgpu":
             note(f"EC not reachable ({e}): panel stays on the iGPU")
         return
@@ -719,11 +772,11 @@ def cmd_boot():
             if shutil.which("plymouth") and subprocess.run(["plymouth", "--ping"]).returncode == 0:
                 sh("plymouth", "quit", check=False)
             to_igpu(fd, igpu, dgpu)
-        remove_udev_rule()
+        clear_primary()
         return
     if b & GPU_MUX and edp_connected(dgpu):
         L("panel is already on the dGPU")
-        write_udev_rule(dgpu)
+        set_primary(igpu, dgpu)
         return
     wstate(PENDING, f"boot {time.strftime('%Y-%m-%d %H:%M')}")
     t0 = uptime()
@@ -774,11 +827,139 @@ def cmd_ok():
     print("ok set.")
 
 
+# ---------- report (diagnostics for bug reports, mainly for the experimental KDE support) ----------
+
+def _run(cmd, limit=None, env=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env)
+        out = (r.stdout + r.stderr).rstrip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        out = f"({cmd[0]}: {e})"
+    lines = out.splitlines()
+    return "\n".join(lines[-limit:] if limit else lines)
+
+
+def _proc_info(pid):
+    """cmdline, KWIN_DRM_DEVICES and the open /dev/dri nodes (with their PCI device) of a process."""
+    cmd = rfile(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+    try:
+        env = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        kenv = [e.decode(errors="replace") for e in env if e.startswith(b"KWIN_DRM_DEVICES=")]
+    except OSError:
+        kenv = []
+    nodes = set()
+    for fdp in glob.glob(f"/proc/{pid}/fd/*"):
+        try:
+            t = os.readlink(fdp)
+        except OSError:
+            continue
+        if t.startswith("/dev/dri/"):
+            n = os.path.basename(t)
+            pci = os.path.basename(os.path.realpath(f"/sys/class/drm/{n}/device"))
+            nodes.add(f"{t} ({pci})")
+    return f"  pid {pid}: {cmd}\n    env: {kenv or 'KWIN_DRM_DEVICES not set'}\n    open: {sorted(nodes) or '-'}"
+
+
+def cmd_report():
+    import io, contextlib, socket, hashlib
+    out = []
+    sec = lambda title: out.append(f"\n===== {title} =====")
+    sec("fw16-mux")
+    me = os.path.realpath(sys.argv[0])
+    out.append(f"script {me} sha256 {hashlib.sha256(open(me, 'rb').read()).hexdigest()[:16]}")
+    out.append(f"running as uid {os.geteuid()}" + ("" if os.geteuid() == 0 else "  (NOT root: run it with sudo)"))
+    sec("system")
+    osr = dict(x.split("=", 1) for x in rfile("/etc/os-release").splitlines() if "=" in x)
+    out.append(f"distro: {osr.get('PRETTY_NAME', '?').strip(chr(34))}")
+    out.append(f"kernel: {os.uname().release}")
+    out.append("cmdline: " + re.sub(r"UUID=[0-9a-fA-F-]+", "UUID=<uuid>", rfile("/proc/cmdline")))
+    out.append(f"lockdown: {rfile('/sys/kernel/security/lockdown', '?')}")
+    out.append(f"product: {rfile('/sys/class/dmi/id/product_name')} / BIOS {rfile('/sys/class/dmi/id/bios_version')}")
+    sec("desktop")
+    out.append(f"display manager: {display_manager() or 'unknown'}")
+    for c in (["kwin_wayland", "--version"], ["plasmashell", "--version"], ["sddm", "--version"],
+              ["gnome-shell", "--version"], ["mutter", "--version"]):
+        if shutil.which(c[0]):
+            out.append(f"{c[0]}: {_run(c, 1)}")
+    for f in ["/etc/sddm.conf"] + sorted(glob.glob("/etc/sddm.conf.d/*")) + sorted(glob.glob("/usr/lib/sddm/sddm.conf.d/*")):
+        lines = [x for x in rfile(f).splitlines() if x.strip().startswith(("[", "DisplayServer", "CompositorCommand",
+                                                                            "GreeterEnvironment", "Current"))]
+        if lines:
+            out.append(f"{f}: " + " | ".join(lines))
+    for f in glob.glob("/run/systemd/sessions/*"):
+        if not f.endswith(".ref"):
+            p = dict(x.split("=", 1) for x in rfile(f).splitlines() if "=" in x)
+            out.append(f"session {os.path.basename(f)}: " + " ".join(f"{k}={p.get(k, '')}" for k in
+                       ("CLASS", "TYPE", "DESKTOP", "SERVICE", "SEAT", "ACTIVE", "STATE")))
+    sec("fw16-mux status")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            cmd_status()
+        except Exception as e:
+            print(f"status failed: {e}")
+    out.append(buf.getvalue().rstrip())
+    for f in (UDEV_RULE, KWIN_ENV, KWIN_DROPIN):
+        out.append(f"{f}: {rfile(f, '(missing)')}")
+    sec("compositor processes (which GPU they use)")
+    names = ("kwin_wayland", "kwin_x11", "Xorg", "Xwayland", "gnome-shell", "sddm-greeter", "sddm-greeter-qt6",
+             "plasmashell")
+    for d in sorted(glob.glob("/proc/[0-9]*")):
+        if rfile(f"{d}/comm") in names:
+            out.append(_proc_info(os.path.basename(d)))
+    sec("GPUs")
+    for pci in find_gpus():
+        if not pci:
+            continue
+        out.append(f"{pci}: driver bound={bound(pci)} card={drm_card(pci)} "
+                   f"busy={rfile(f'/sys/bus/pci/devices/{pci}/gpu_busy_percent', '?')}% "
+                   f"runtime={rfile(f'/sys/bus/pci/devices/{pci}/power/runtime_status', '?')}")
+        for con in sorted(glob.glob(f"/sys/bus/pci/devices/{pci}/drm/card*/card*-*")):
+            out.append(f"  {os.path.basename(con)}: {rfile(con + '/status')} {rfile(con + '/enabled')} "
+                       f"modes={rfile(con + '/modes').splitlines()[:1]}")
+        clients = rfile(f"/sys/kernel/debug/dri/{pci}/clients")
+        if clients:
+            out.append("  DRM clients:\n" + "\n".join("    " + x for x in clients.splitlines()))
+    sec("fw16-mux log (last 120 lines)")
+    out.append("\n".join(rfile(LOG).splitlines()[-120:]))
+    sec("journal: fw16-mux and display manager (this boot)")
+    out.append(_run(["journalctl", "-b", "--no-pager", "-o", "short-monotonic", "-u", "fw16-mux", "-u",
+                     "fw16-mux-confirm", "-u", "fw16-mux-switch", "-u", "display-manager", "-u", "sddm",
+                     "-u", "gdm"], 150))
+    sec("kernel: amdgpu / drm (this boot, last 150)")
+    out.append("\n".join([x for x in _run(["dmesg", "--time-format", "raw"]).splitlines()
+                          if "amdgpu" in x or "drm" in x or "eDP" in x][-150:]))
+    user = os.environ.get("SUDO_USER")
+    if user and user != "root":
+        import pwd
+        uid = pwd.getpwnam(user).pw_uid
+        env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+               "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"}
+        sec("user journal: plasma-kwin_wayland (this boot, last 150)")
+        out.append(_run(["runuser", "-u", user, "--", "journalctl", "--user", "-b", "--no-pager", "-o",
+                         "short-monotonic", "-u", "plasma-kwin_wayland"], 150, env))
+        sec("user manager environment (KWIN*)")
+        out.append("\n".join(x for x in _run(["runuser", "-u", user, "--", "systemctl", "--user",
+                                               "show-environment"], None, env).splitlines() if "KWIN" in x)
+                   or "no KWIN_* variable")
+        q = shutil.which("qdbus6") or shutil.which("qdbus")
+        if q and have_kwin():
+            sec("KWin supportInformation")
+            out.append(_run(["runuser", "-u", user, "--", q, "org.kde.KWin", "/KWin", "supportInformation"],
+                            None, env))
+    text = "\n".join(out)
+    for real, fake in ((socket.gethostname(), "<host>"), (user, "<user>")):
+        if real and len(real) > 2:
+            text = text.replace(real, fake)
+    print("fw16-mux report. Hostname and user name are replaced; please read it before posting it publicly.")
+    print(text)
+
+
 UNITS = {
     "fw16-mux.service": f"""[Unit]
 Description=FW16 panel MUX: restore the last chosen GPU
 After=systemd-modules-load.service systemd-udevd.service plymouth-start.service
-Before=display-manager.service gdm.service lactd.service fw16-mux-confirm.service
+Before=display-manager.service gdm.service sddm.service lactd.service fw16-mux-confirm.service
 
 [Service]
 Type=oneshot
@@ -863,7 +1044,7 @@ def cmd_uninstall():
     for name in UNITS:
         unlink(f"{UNIT_DIR}/{name}")
     sh("systemctl", "daemon-reload", check=False)
-    remove_udev_rule()
+    clear_primary()
     for p in (BIN, TRAY_BIN, POLKIT, AUTOSTART, APPDESKTOP):
         unlink(p)
     print(f"Removed. The state in {STATE} is kept; from the next boot the panel is on the iGPU.")
@@ -878,6 +1059,9 @@ def main():
         return
     if cmd == "status":
         cmd_status()
+        return
+    if cmd == "report":
+        cmd_report()
         return
     if os.geteuid() != 0:
         sys.exit("Needs root (sudo).")

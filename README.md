@@ -17,8 +17,11 @@ Switch". On Linux, amdgpu and vga_switcheroo cannot do it yet.
 
 - Framework Laptop 16 with the Radeon RX 7700S graphics module (PCI `1002:7480`)
 - `amdgpu` driver for both GPUs, systemd, Python 3
-- GNOME on Wayland with GDM. The dGPU is made Mutter's primary GPU through the udev
-  tag `mutter-device-preferred-primary`. KDE Plasma and other desktops are not supported yet.
+- A Wayland desktop:
+  - **GNOME with GDM** (tested). The dGPU is made Mutter's primary GPU through the udev
+    tag `mutter-device-preferred-primary`.
+  - **KDE Plasma 6 with SDDM: experimental, untested.** See [KDE Plasma (experimental)](#kde-plasma-experimental).
+  - Other desktops and X11 sessions are not supported.
 - **Kernel lockdown must be off** (see [Secure Boot and kernel lockdown](#secure-boot-and-kernel-lockdown)).
   `/sys/kernel/security/lockdown` must read `[none]`.
 - For the tray app: GTK 3, PyGObject, `libayatana-appindicator` or `libappindicator-gtk3`,
@@ -29,7 +32,7 @@ Switch". On Linux, amdgpu and vga_switcheroo cannot do it yet.
 | Setup | Status |
 |---|---|
 | FW16 1st gen (Ryzen 7040) + RX 7700S, GNOME/GDM | **works** (tested) |
-| FW16 1st gen + RX 7700S, KDE Plasma (KWin/SDDM) | **not supported yet.** The switch itself would run, but KWin ignores Mutter's udev tag and needs its own primary-GPU setup (`KWIN_DRM_DEVICES`). Untested. |
+| FW16 1st gen + RX 7700S, KDE Plasma 6 Wayland (KWin/SDDM) | **experimental, untested.** See [KDE Plasma (experimental)](#kde-plasma-experimental). Test reports wanted. |
 | FW16 2nd gen (Ryzen AI 300) + RX 7700S | untested. The EC firmware differs; the tool checks the EC signature and the module-present bit and refuses if they don't match. |
 | Any FW16 + RTX 5070 module | **not supported.** The tool only acts on the RX 7700S and leaves the panel on the iGPU otherwise. The 2nd-gen platform offers NVIDIA-only, hybrid and Advanced Optimus modes in the firmware setup. |
 | No graphics module / expansion bay shell | the tool does nothing |
@@ -46,7 +49,7 @@ This installs:
 | Path | What |
 |---|---|
 | `/usr/local/bin/fw16-mux` | the tool |
-| `/etc/systemd/system/fw16-mux.service` | applies the stored choice at boot, before GDM |
+| `/etc/systemd/system/fw16-mux.service` | applies the stored choice at boot, before the display manager |
 | `/etc/systemd/system/fw16-mux-confirm.service` | confirms a dGPU boot when you log in |
 | `/usr/local/bin/fw16-mux-tray` | tray app |
 | `/usr/share/polkit-1/actions/org.fw16mux.policy` | lets the tray run `fw16-mux` after a password prompt |
@@ -60,7 +63,7 @@ This installs:
 
 The tray icon shows `iGPU` or `dGPU`. The menu can:
 
-- **Switch to … now.** This ends the GNOME session, so save your work first.
+- **Switch to … now.** This ends the desktop session, so save your work first.
 - **From next boot: use …** stores the choice for the next boot only.
 - show the status and the log.
 
@@ -68,14 +71,15 @@ The tray icon shows `iGPU` or `dGPU`. The menu can:
 
 ```sh
 fw16-mux status                    # current state (run with sudo to read the EC too)
-sudo fw16-mux set dgpu             # switch now (ends the GNOME session!)
+sudo fw16-mux set dgpu             # switch now (ends the desktop session!)
 sudo fw16-mux set igpu             # switch back now
 sudo fw16-mux set dgpu --boot      # only store the choice; applied at the next boot
 sudo fw16-mux ok                   # confirm a dGPU switch without logging in
+sudo fw16-mux report > report.txt  # diagnostics for a bug report
 ```
 
 During a switch **the panel is black for 10-20 seconds**. Don't press anything. The
-power button shuts the laptop down. The GDM login screen appears afterwards.
+power button shuts the laptop down. The login screen appears afterwards.
 
 ## Safety net
 
@@ -87,7 +91,7 @@ power button shuts the laptop down. The GDM login screen appears afterwards.
 - **Escape hatch:** add `fw16mux=igpu` to the kernel command line in your boot loader menu.
   That boot stays on the iGPU.
 - The choice persists in `/var/lib/fw16-mux/target`. The EC resets the MUX to the iGPU
-  at every power cycle, and `fw16-mux.service` switches it again before GDM starts.
+  at every power cycle, and `fw16-mux.service` switches it again before the display manager starts.
 
 ## How it works
 
@@ -111,21 +115,80 @@ panel. The sequence that works:
 
 **iGPU → dGPU**
 
-1. Stop GDM and any services that keep the dGPU open.
+1. Stop the display manager (GDM/SDDM) and any services that keep the dGPU open.
 2. Blank the iGPU framebuffer, force the iGPU eDP connector off, and wait for the panel power cycle.
 3. Write a udev rule that tags the dGPU as Mutter's preferred primary GPU.
 4. Unbind the dGPU from amdgpu, flip the MUX through the EC, then bind the dGPU again.
    amdgpu probes the eDP as it does at boot and finds the panel.
-5. Start GDM.
+5. KDE only (experimental): write `KWIN_DRM_DEVICES=<dGPU card>:<iGPU card>` for KWin.
+6. Start the display manager.
 
 **dGPU → iGPU**
 
-1. Stop GDM, then force the dGPU eDP off and unbind the dGPU.
+1. Stop the display manager, then force the dGPU eDP off and unbind the dGPU.
 2. Flip the MUX to the iGPU.
 3. Run a full off/on cycle on the iGPU eDP. The tool checks link training in dmesg and in
    debugfs `link_settings`, retries up to 3 times, and as a last resort suspends for 5 s
    (resume retrains the link).
-4. Start GDM, then bind the dGPU again so it stays available for PRIME offload.
+4. Remove the primary-GPU hints, start the display manager, then bind the dGPU again so it
+   stays available for PRIME offload.
+
+## KDE Plasma (experimental)
+
+> **Untested.** Nobody has run this on KDE yet. The safety net (login confirmation,
+> watchdog, iGPU fallback) works the same way, so a failed switch should end on the iGPU
+> after a reboot at worst. Please report back either way.
+
+The MUX switch itself does not depend on the desktop. What differs is how the compositor
+picks its primary GPU. KWin ignores Mutter's udev tag and reads `KWIN_DRM_DEVICES`
+instead: the first device in the list is the primary GPU. When the panel is on the dGPU,
+fw16-mux writes
+
+```
+KWIN_DRM_DEVICES=/dev/dri/cardD:/dev/dri/cardI      # dGPU first, then iGPU
+```
+
+to two places, both under `/run` (gone after a reboot, rewritten by the boot service):
+
+- `/run/environment.d/61-fw16-mux.conf` (read by the systemd user manager at login)
+- `/run/systemd/user/plasma-kwin_wayland.service.d/61-fw16-mux.conf` (drop-in for KWin's unit)
+
+The iGPU stays in the list because the mainboard's USB-C ports and expansion cards are
+driven by the iGPU. The card numbers change on every rebind, so they are written after
+the dGPU is bound. The files are only written when `kwin_wayland` is installed, and they
+are removed when the panel goes back to the iGPU.
+
+Not handled on KDE:
+
+- **Plasma X11 sessions.** Xorg ignores `KWIN_DRM_DEVICES`.
+- **The SDDM greeter** gets no hint. It should still show up on the panel, rendered on the
+  iGPU and copied to the dGPU, but it may be black. If it is, the watchdog reboots after
+  5 minutes and the panel is back on the iGPU.
+- If your systemd user manager keeps running after logout (lingering), it will not pick
+  up the new variable until it restarts.
+
+### What to send when testing on KDE
+
+Open an issue with the **KDE test report** template, or include the following:
+
+1. **Result:** did the panel show the login screen after the switch? After login, does the
+   desktop run on the RX 7700S? You can check that with `cat /sys/class/drm/card*/device/gpu_busy_percent`
+   while moving windows, or in the report below (compositor processes and DRM clients).
+2. **Setup:** distribution, Plasma version, whether SDDM uses the Wayland or X11 greeter,
+   and whether you log into a Plasma Wayland or X11 session.
+3. **Report:** run this right after the switch, logged in on the panel, or after the reboot
+   if it failed:
+
+   ```sh
+   sudo fw16-mux report > fw16-mux-report.txt
+   ```
+
+   It collects the fw16-mux state and log, the display manager and KWin journal, which
+   GPU each compositor process has open, KWin's `KWIN_DRM_DEVICES` as the process sees
+   it, the DRM clients per GPU, amdgpu kernel messages, and KWin's `supportInformation`.
+   Hostname, user name and disk UUIDs are replaced. Please still read it before you post it.
+4. If the panel stayed black: how long, whether the watchdog rebooted, and the output of
+   `journalctl -b -1 -u fw16-mux -u fw16-mux-switch -u sddm --no-pager` from the next boot.
 
 ## Logs
 
@@ -197,7 +260,7 @@ Reports from other machines, BIOS versions and desktops are welcome.
 ## Known limitations
 
 - Does not work on kernels with lockdown (see above).
-- Only GNOME/GDM is handled.
+- Only GNOME/GDM is tested. KDE Plasma support is experimental and untested.
 - `lactd.service` is stopped during a switch if it is running, because it keeps the dGPU open.
   Other tools that hold `/dev/dri/*` of the dGPU make the switch fail. The tool then falls
   back to the iGPU.
