@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psierra117
+"""fw16-mux: switch the internal panel of the Framework Laptop 16 between the iGPU (Radeon 780M)
+and the dGPU (Radeon RX 7700S graphics module).
+
+Method: turn the panel off on the iGPU, unbind the dGPU from amdgpu, flip the MUX through the EC
+(byte 0x150 of the EC shared memory = I/O port 0xF50, the same thing ACPI \\_SB.MUX1.DMCF does),
+bind the dGPU again; amdgpu then detects the panel as it does at boot.
+Mutter/GDM takes the dGPU as primary GPU (udev tag mutter-device-preferred-primary).
+
+The choice is stored in /var/lib/fw16-mux/target and re-applied at every boot before GDM starts
+(the EC itself resets the MUX to the iGPU on every reboot or power-off).
+Without an RX 7700S (or without access to the EC) the panel always stays on the iGPU.
+
+Safety:
+  - Every switch to the dGPU must be confirmed: by a graphical login on the panel or by
+    "fw16-mux ok". If the machine restarts before that (crash, watchdog, hard reset),
+    the next boot falls back to the iGPU and stores iGPU as the choice.
+  - A watchdog reboots via SysRq if a switch hangs or (for a switch at runtime) is not
+    confirmed within 5 minutes.
+  - Escape hatch: add the kernel parameter fw16mux=igpu in your boot loader menu.
+
+Usage (everything except status needs root):
+  fw16-mux status                  current state and stored choice
+  fw16-mux set igpu|dgpu           store the choice and switch now (ends the GNOME session!)
+  fw16-mux set igpu|dgpu --boot    only store the choice, applies from the next boot
+  fw16-mux ok                      the picture is fine (confirms a dGPU switch)
+  fw16-mux install | uninstall     install/remove the boot service (and the tray app, if present)
+Internal: boot (fw16-mux.service), confirm-wait (fw16-mux-confirm.service), _switch (systemd-run)
+Log: /var/log/fw16-mux.log and journalctl -u fw16-mux -u fw16-mux-confirm -u fw16-mux-switch
+"""
+import os, sys, time, subprocess, glob, signal, shutil
+
+PORT_ID, PORT_CTL = 0xE20, 0xF50
+SET_APU, SET_GPU, GPU_MUX, GPU_PRESENT = 0x01, 0x02, 0x04, 0x08
+AMD, DGPU_IDS = "0x1002", {"0x7480"}          # Navi 33 = RX 7700S (FW16 graphics module)
+DRV = "/sys/bus/pci/drivers/amdgpu"
+STATE = "/var/lib/fw16-mux"
+TARGET, PENDING, LASTMSG = f"{STATE}/target", f"{STATE}/pending", f"{STATE}/last"
+RUN = "/run/fw16-mux"
+DEADLINE, OKFILE = f"{RUN}/deadline", f"{RUN}/ok"
+UDEV_RULE = "/run/udev/rules.d/61-fw16-mux.rules"
+LOG = "/var/log/fw16-mux.log"
+PREFIX = "/usr/local"
+BIN = f"{PREFIX}/bin/fw16-mux"
+TRAY_BIN = f"{PREFIX}/bin/fw16-mux-tray"
+POLKIT = "/usr/share/polkit-1/actions/org.fw16mux.policy"
+AUTOSTART = "/etc/xdg/autostart/fw16-mux-tray.desktop"
+APPDESKTOP = f"{PREFIX}/share/applications/fw16-mux-tray.desktop"
+UNIT_DIR = "/etc/systemd/system"
+STEP_TIMEOUT = 120      # s, the longest a switch itself may take
+CONFIRM_TIMEOUT = 300   # s after GDM starts (runtime switch) for a login or "ok"
+GPU_SERVICES = ["lactd.service"]   # system services that keep the dGPU open (stopped only if running)
+
+_log = None
+
+
+def L(msg):
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    if _log:
+        _log.write(f"{time.strftime('%Y-%m-%d')} {line}\n")
+        _log.flush()
+        os.fsync(_log.fileno())
+
+
+def rfile(p, default=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def wfile(p, val):
+    with open(p, "w") as f:
+        f.write(val)
+
+
+def wstate(p, val):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(val + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)                             # the tray app reads it as a normal user
+    os.replace(tmp, p)
+    d = os.open(STATE, os.O_RDONLY)
+    os.fsync(d)
+    os.close(d)
+
+
+def unlink(p):
+    try:
+        os.unlink(p)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def note(msg):
+    L(msg)
+    try:
+        wstate(LASTMSG, f"{time.strftime('%Y-%m-%d %H:%M')} {msg}")
+    except OSError:
+        pass
+
+
+def sh(*cmd, check=True):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    out = (r.stdout + r.stderr).strip()
+    if out:
+        L(f"  [{' '.join(cmd)}] {out[-800:]}")
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(cmd)} -> exit {r.returncode}")
+    return r.returncode
+
+
+def uptime():
+    return float(open("/proc/uptime").read().split()[0])
+
+
+def dmesg_tail(since):
+    r = subprocess.run(["dmesg", "--time-format", "raw"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        try:
+            t = float(line.split("]", 1)[0].strip("[ "))
+        except ValueError:
+            continue
+        if t >= since and any(k in line for k in ("DMUB", "eDP", "edp", "error", "fail", "Cannot")):
+            L(f"  dmesg: {line}")
+
+
+# ---------- hardware discovery ----------
+
+def find_gpus():
+    """(iGPU, dGPU) as PCI addresses; dGPU is None if no RX 7700S is installed."""
+    igpu = dgpu = None
+    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        if rfile(f"{d}/vendor") != AMD or not rfile(f"{d}/class").startswith("0x03"):
+            continue
+        if rfile(f"{d}/device") in DGPU_IDS:
+            dgpu = os.path.basename(d)
+        elif rfile(f"{d}/boot_vga") == "1":
+            igpu = os.path.basename(d)
+    return igpu, dgpu
+
+
+def drm_card(pci):
+    c = glob.glob(f"/sys/bus/pci/devices/{pci}/drm/card[0-9]*")
+    return os.path.basename(c[0]) if c else None
+
+
+def edp_of(pci):
+    card = drm_card(pci)
+    e = glob.glob(f"/sys/class/drm/{card}-eDP-*") if card else []
+    return e[0] if e else None
+
+
+def fb_of(pci):
+    for f in glob.glob("/sys/class/graphics/fb[0-9]*"):
+        if os.path.realpath(f"{f}/device").endswith(pci):
+            return f
+    return None
+
+
+def bound(pci):
+    return os.path.realpath(f"/sys/bus/pci/devices/{pci}/driver") == os.path.realpath(DRV)
+
+
+def holders(pci):
+    nodes = {f"/dev/dri/{os.path.basename(n)}" for n in glob.glob(f"/sys/bus/pci/devices/{pci}/drm/*")
+             if os.path.basename(n).startswith(("card", "renderD")) and "-" not in os.path.basename(n)}
+    found = {}
+    for p in glob.glob("/proc/[0-9]*"):
+        try:
+            for fd in os.listdir(f"{p}/fd"):
+                try:
+                    if os.readlink(f"{p}/fd/{fd}") in nodes:
+                        found[p[6:]] = rfile(f"{p}/comm")
+                        break
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    found.pop(str(os.getpid()), None)
+    return found
+
+
+def edp_info(path):
+    if not path:
+        return "no eDP connector"
+    try:
+        edid = len(open(f"{path}/edid", "rb").read())
+    except OSError:
+        edid = -1
+    return (f"{os.path.basename(path)} status={rfile(path + '/status', '?')} "
+            f"enabled={rfile(path + '/enabled', '?')} edid={edid} B modes={rfile(path + '/modes').split()[:2]}")
+
+
+def edp_connected(pci):
+    e = edp_of(pci)
+    return bool(e) and rfile(f"{e}/status") == "connected" and bool(rfile(f"{e}/modes"))
+
+
+# ---------- EC ----------
+
+def open_ec(write):
+    lock = rfile("/sys/kernel/security/lockdown")
+    if lock and "[none]" not in lock:
+        raise RuntimeError(f"kernel lockdown is active ({lock}), /dev/port is blocked")
+    fd = os.open("/dev/port", os.O_RDWR if write else os.O_RDONLY)
+    if os.pread(fd, 2, PORT_ID) != b"EC":
+        os.close(fd)
+        raise RuntimeError("no EC shared memory at port 0xE00 ('EC' missing at 0xE20)")
+    return fd
+
+
+def rd(fd):
+    return os.pread(fd, 1, PORT_CTL)[0]
+
+
+def desc(b):
+    return f"0x{b:02X} (MUX {'dGPU' if b & GPU_MUX else 'iGPU'}, module {'present' if b & GPU_PRESENT else 'MISSING'})"
+
+
+def mux(fd, to_gpu):
+    """Set the MUX request and wait until the EC has carried it out (it polls every 10 ms)."""
+    bit = SET_GPU if to_gpu else SET_APU
+    for _ in range(5):
+        cur = rd(fd)
+        if bool(cur & GPU_MUX) == to_gpu and not cur & 0x03:
+            return cur
+        os.pwrite(fd, bytes([(cur & ~0x03) | bit]), PORT_CTL)
+        for _ in range(20):
+            time.sleep(0.01)
+            cur = rd(fd)
+            if not cur & 0x03:
+                break
+        if bool(cur & GPU_MUX) == to_gpu and not cur & 0x03:
+            return cur
+    raise RuntimeError(f"the EC did not carry out the MUX request ({desc(rd(fd))})")
+
+
+# ---------- watchdog ----------
+
+def set_deadline(sec):
+    os.makedirs(RUN, exist_ok=True)
+    wfile(DEADLINE, str(time.time() + sec))
+
+
+def start_watchdog(sec):
+    set_deadline(sec)
+    pid = os.fork()
+    if pid:
+        L(f"watchdog running (PID {pid}), deadline {sec} s")
+        return pid
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while True:
+        time.sleep(1)
+        try:
+            dl = float(rfile(DEADLINE))
+        except ValueError:
+            continue
+        if time.time() > dl:
+            L("WATCHDOG: deadline passed -> sync + reboot via SysRq (the EC resets the MUX to the iGPU, "
+              "the next boot stays on the iGPU)")
+            try:
+                wfile("/proc/sys/kernel/printk", "1")
+                wfile("/proc/sysrq-trigger", "s")
+                time.sleep(2)
+                wfile("/proc/sysrq-trigger", "b")
+            except OSError as e:
+                L(f"WATCHDOG: SysRq failed: {e}; systemctl reboot -ff")
+                os.execvp("systemctl", ["systemctl", "reboot", "-ff"])
+            os._exit(1)
+
+
+def stop_watchdog(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError):
+        pass
+
+
+# ---------- switching ----------
+
+def udev_reload():
+    sh("udevadm", "control", "--reload", check=False)
+
+
+def write_udev_rule(dgpu):
+    os.makedirs(os.path.dirname(UDEV_RULE), exist_ok=True)
+    wfile(UDEV_RULE, "# written by fw16-mux: the panel is on the RX 7700S, Mutter should use it as primary GPU\n"
+                     f'SUBSYSTEM=="drm", KERNEL=="card[0-9]*", KERNELS=="{dgpu}", TAG+="mutter-device-preferred-primary"\n')
+    udev_reload()
+
+
+def remove_udev_rule():
+    if unlink(UDEV_RULE):
+        udev_reload()
+
+
+def wait_free(pci, sec=15):
+    h = {}
+    for _ in range(sec * 2):
+        h = holders(pci)
+        if not h:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"dGPU is still in use: {h}")
+
+
+def to_dgpu(fd, igpu, dgpu):
+    """Panel from the iGPU to the dGPU. Requires: no display server running, dGPU not in use.
+    Raises on failure; the caller must then call to_igpu()."""
+    dev = f"/sys/bus/pci/devices/{dgpu}"
+    wfile(f"{dev}/power/control", "on")
+    ifb, iedp = fb_of(igpu), edp_of(igpu)
+    time.sleep(1.0)                                  # iGPU fbdev takes over after GDM/Plymouth exit
+    for path, val in ((f"{ifb}/blank" if ifb else None, "4"),       # FB_BLANK_POWERDOWN
+                      (f"{iedp}/status" if iedp else None, "off")):  # force the iGPU eDP to disconnected
+        if path:
+            try:
+                wfile(path, val)
+            except OSError as e:
+                L(f"   {path} <- {val}: {e} (continuing)")
+    time.sleep(1.5)                                  # eDP T12 (power cycle) >= 500 ms
+    L(f"   iGPU: {edp_info(iedp)}")
+    write_udev_rule(dgpu)                            # before bind: the new card node gets the tag on add
+    L("   unbinding dGPU")
+    wfile(f"{DRV}/unbind", dgpu)
+    time.sleep(0.5)
+    L(f"   MUX to dGPU: EC {desc(mux(fd, True))}")
+    time.sleep(0.5)
+    L("   binding dGPU")
+    wfile(f"{DRV}/bind", dgpu)
+    for _ in range(40):
+        if edp_of(dgpu) and rfile(f"{edp_of(dgpu)}/status"):
+            break
+        time.sleep(0.25)
+    time.sleep(1)
+    edp = edp_of(dgpu)
+    if edp and not edp_connected(dgpu):
+        dbg = f"/sys/kernel/debug/dri/{dgpu}/{os.path.basename(edp).split('-', 1)[1]}"
+        try:
+            wfile(f"{dbg}/allow_edp_hotplug_detection", "1")
+            wfile(f"{dbg}/trigger_hotplug", "1")
+            time.sleep(3)
+        except OSError as e:
+            L(f"   trigger_hotplug not possible: {e}")
+    L(f"   dGPU: {edp_info(edp)}")
+    if not edp_connected(dgpu):
+        raise RuntimeError("the dGPU does not detect the panel")
+    sh("udevadm", "settle", "-t", "10", check=False)
+
+
+def link_failed(pci, since):
+    """True if amdgpu has reported a link training failure for this GPU since 'since'."""
+    r = subprocess.run(["dmesg", "--time-format", "raw"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        try:
+            t = float(line.split("]", 1)[0].strip("[ "))
+        except ValueError:
+            continue
+        if t >= since and pci in line and ("enabling link" in line and "failed" in line
+                                           or "training attempt" in line and "failed" in line):
+            return True
+    return False
+
+
+def link_lanes(pci):
+    """Current lane count of the eDP link according to amdgpu debugfs (0 = no link), None = not readable."""
+    edp = edp_of(pci)
+    if not edp:
+        return None
+    name = os.path.basename(edp).split("-", 1)[1]
+    txt = rfile(f"/sys/kernel/debug/dri/{pci}/{name}/link_settings", "")
+    try:
+        return int(txt.split("Current:", 1)[1].split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def igpu_panel_once(igpu, first):
+    """Turn the panel on at the iGPU (fbdev modeset, GDM not running yet). True = link is up.
+    Always with a full off/on cycle: a training that already failed before the MUX switch
+    leaves the CRTC 'on', and a plain unblank would then not train again."""
+    iedp, ifb = edp_of(igpu), fb_of(igpu)
+    for path, val in ((f"{ifb}/blank" if ifb else None, "4"), (f"{iedp}/status" if iedp else None, "off")):
+        if path:
+            try:
+                wfile(path, val)
+            except OSError as e:
+                L(f"   {path} <- {val}: {e} (continuing)")
+    time.sleep(1.0 if first else 3.0)
+    t = uptime()
+    if iedp:
+        wfile(f"{iedp}/status", "detect")
+    time.sleep(0.5)
+    if ifb:
+        wfile(f"{ifb}/blank", "0")
+    # Success shows after < 1 s (lanes > 0), failure after ~3.5 s (4 attempts) in dmesg.
+    good = 0
+    for _ in range(24):                              # at most 6 s
+        time.sleep(0.25)
+        if link_failed(igpu, t):
+            L(f"   iGPU: {edp_info(edp_of(igpu))} lanes={link_lanes(igpu)}")
+            return False
+        lanes = link_lanes(igpu)
+        good = good + 1 if lanes is not None and lanes > 0 else 0
+        if good >= 4:                                # stable for 1 s
+            break
+    lanes = link_lanes(igpu)
+    L(f"   iGPU: {edp_info(edp_of(igpu))} lanes={lanes}")
+    if link_failed(igpu, t):
+        return False
+    return lanes is None or lanes > 0
+
+
+def igpu_panel_on(igpu):
+    """With retries; as a last resort a short suspend (resume trains the panel again)."""
+    for i in range(3):
+        try:
+            if igpu_panel_once(igpu, i == 0):
+                return True
+        except OSError as e:
+            L(f"   turning the panel on at the iGPU FAILED: {e}")
+        L(f"   iGPU link training failed (attempt {i + 1}/3)")
+    L("   last resort: suspend for 5 s (rtcwake)")
+    t = uptime()
+    sh("rtcwake", "-m", "mem", "-s", "5", check=False)
+    time.sleep(3)
+    lanes = link_lanes(igpu)
+    L(f"   iGPU: {edp_info(edp_of(igpu))} lanes={lanes}")
+    if link_failed(igpu, t) or lanes == 0:
+        L("   iGPU panel still has no link after suspend")
+        return False
+    return True
+
+
+def to_igpu(fd, igpu, dgpu, rebind=True):
+    """Panel back to the iGPU. Requires: no display server running. Does as much as it can.
+    rebind=False: the dGPU stays unbound and the caller binds it with rebind_dgpu()
+    (after GDM has started, so the panel is not black for ~6 s longer)."""
+    ok = True
+    if dgpu and bound(dgpu):
+        # Turn the panel off cleanly at the dGPU first (like the iGPU side in to_dgpu),
+        # otherwise only the unbind turns it off, without a power sequence.
+        for path, val in ((f"{fb_of(dgpu)}/blank" if fb_of(dgpu) else None, "4"),
+                          (f"{edp_of(dgpu)}/status" if edp_of(dgpu) else None, "off")):
+            if path:
+                try:
+                    wfile(path, val)
+                except OSError as e:
+                    L(f"   {path} <- {val}: {e} (continuing)")
+        time.sleep(1.5)
+        try:
+            L("   unbinding dGPU")
+            wfile(f"{DRV}/unbind", dgpu)
+        except OSError as e:
+            L(f"   unbind FAILED: {e}")
+            ok = False
+    time.sleep(1.5)                                  # eDP T12 (power cycle) >= 500 ms
+    try:
+        L(f"   MUX to iGPU: EC {desc(mux(fd, False))}")
+        time.sleep(1.0)
+    except Exception as e:
+        L(f"   MUX back FAILED: {e}")
+        ok = False
+    remove_udev_rule()
+    if not igpu_panel_on(igpu):
+        ok = False
+    if rebind:
+        rebind_dgpu(dgpu)
+    return ok
+
+
+def rebind_dgpu(dgpu):
+    if not dgpu:
+        return
+    try:
+        if not bound(dgpu):
+            L("   binding dGPU again")
+            wfile(f"{DRV}/bind", dgpu)
+        time.sleep(1)
+        wfile(f"/sys/bus/pci/devices/{dgpu}/power/control", "auto")
+    except OSError as e:
+        L(f"   binding dGPU FAILED: {e}")
+
+
+# ---------- state ----------
+
+def target():
+    t = rfile(TARGET, "igpu")
+    return t if t in ("igpu", "dgpu") else "igpu"
+
+
+def cmdline_override():
+    return "fw16mux=igpu" in rfile("/proc/cmdline").split()
+
+
+def wait_gpus(sec=30):
+    """Waits until amdgpu has bound both GPUs. Returns (igpu, dgpu); dgpu None = not present."""
+    igpu = dgpu = None
+    for _ in range(sec * 4):
+        igpu, dgpu = find_gpus()
+        if igpu and bound(igpu) and drm_card(igpu) and (not dgpu or (bound(dgpu) and edp_of(dgpu))):
+            return igpu, dgpu
+        time.sleep(0.25)
+    return igpu, (dgpu if dgpu and bound(dgpu) and edp_of(dgpu) else None)
+
+
+def dgpu_problem(fd, igpu, dgpu):
+    """None if switching to the dGPU is allowed, otherwise the reason."""
+    if not dgpu:
+        return "no RX 7700S found (or not bound to amdgpu / no eDP connector)"
+    if not igpu or not bound(igpu):
+        return "iGPU not bound to amdgpu"
+    if not os.path.exists("/sys/bus/acpi/devices/MSFT0007:00"):
+        return "ACPI DisplayMux device MSFT0007 missing"
+    b = rd(fd)
+    if not b & GPU_PRESENT:
+        return f"the EC reports no graphics module ({desc(b)})"
+    if b & 0x33:
+        return f"pending EC request ({desc(b)})"
+    return None
+
+
+def graphical_login_since(mono_us):
+    """True if a graphical user session on seat0 has been active since mono_us (CLOCK_MONOTONIC, us)."""
+    # logind state files instead of loginctl: no D-Bus needed
+    for f in glob.glob("/run/systemd/sessions/*"):
+        if f.endswith(".ref"):
+            continue
+        p = dict(x.split("=", 1) for x in rfile(f).splitlines() if "=" in x)
+        try:
+            ts = int(p.get("MONOTONIC", "0"))
+        except ValueError:
+            ts = 0
+        if (p.get("CLASS") == "user" and p.get("TYPE") in ("wayland", "x11") and p.get("SEAT") == "seat0"
+                and p.get("ACTIVE") == "1" and p.get("STATE") == "active" and p.get("REMOTE") == "0"
+                and ts >= mono_us):
+            return True
+    return False
+
+
+def confirmed(mono_us):
+    return os.path.exists(OKFILE) or graphical_login_since(mono_us)
+
+
+# ---------- commands ----------
+
+def cmd_status():
+    igpu, dgpu = find_gpus()
+    print(f"Stored choice:     {target()}" + ("   (confirmation pending)" if os.path.exists(PENDING) else ""))
+    if rfile(LASTMSG):
+        print(f"Last message:      {rfile(LASTMSG)}")
+    if cmdline_override():
+        print("Kernel parameter fw16mux=igpu is set: this boot stays on the iGPU")
+    try:
+        fd = open_ec(False)
+        print(f"EC GPU_CONTROL:    {desc(rd(fd))}")
+    except (OSError, RuntimeError) as e:
+        print(f"EC:                not readable ({e})")
+    print(f"iGPU {igpu}: {edp_info(edp_of(igpu)) if igpu else '-'}")
+    print(f"dGPU {dgpu or '-'}: {edp_info(edp_of(dgpu)) if dgpu else 'no RX 7700S'}")
+    print(f"Primary for Mutter: {'dGPU (udev rule active)' if os.path.exists(UDEV_RULE) else 'iGPU (default)'}")
+    for u in ("fw16-mux.service", "fw16-mux-confirm.service"):
+        st = subprocess.run(["systemctl", "is-enabled", u], capture_output=True, text=True).stdout.strip()
+        print(f"{u}: {st or 'not installed'}")
+
+
+def cmd_set(want, boot_only):
+    if want not in ("igpu", "dgpu"):
+        sys.exit("set igpu | set dgpu")
+    igpu, dgpu = find_gpus()
+    if want == "dgpu" and not dgpu:
+        sys.exit("No RX 7700S in this system: only the iGPU can drive the panel.")
+    wstate(TARGET, want)
+    unlink(PENDING)
+    note(f"choice stored: {want}")
+    if boot_only:
+        print("Applies from the next boot.")
+        return
+    try:
+        on_dgpu = bool(rd(open_ec(False)) & GPU_MUX)
+    except (OSError, RuntimeError) as e:
+        sys.exit(f"EC not reachable ({e}); the choice applies from a boot without lockdown.")
+    if on_dgpu == (want == "dgpu") and (want == "igpu" or edp_connected(dgpu)):
+        print(f"The panel is already on the {want}.")
+        return
+    print("The GNOME session will end. The panel is then BLACK for 10-20 s, this is normal:\n"
+          "please do not press anything (the power button shuts the machine down).\n"
+          "After the switch the login screen appears:\n"
+          f"please log in within {CONFIRM_TIMEOUT // 60} minutes (or run 'sudo fw16-mux ok'),\n"
+          "otherwise the machine reboots and stays on the iGPU.")
+    sys.stdout.flush()
+    time.sleep(3)
+    os.execvp("systemd-run", ["systemd-run", "--unit=fw16-mux-switch", "--collect", "--quiet",
+                              os.path.realpath(sys.argv[0]), "_switch", want])
+
+
+def cmd_switch(want):
+    """Runs as its own systemd unit (otherwise stopping GDM would kill the caller)."""
+    if not os.environ.get("INVOCATION_ID"):
+        sys.exit("internal; please use 'fw16-mux set ...'")
+    igpu, dgpu = find_gpus()
+    fd = open_ec(True)
+    if want == "dgpu":
+        p = dgpu_problem(fd, igpu, dgpu)
+        if p:
+            note(f"switch to dGPU refused: {p}")
+            wstate(TARGET, "igpu")
+            sys.exit(1)
+    unlink(OKFILE)
+    t0 = uptime()
+    wd = start_watchdog(STEP_TIMEOUT)
+    printk = rfile("/proc/sys/kernel/printk", "4")
+    stopped = []
+    result = want
+    try:
+        wfile("/proc/sys/kernel/printk", "1")
+        if want == "igpu" and dgpu and bound(dgpu):
+            iedp = edp_of(igpu)                      # the iGPU must not train while the MUX is still on the dGPU
+            if iedp:
+                try:
+                    wfile(f"{iedp}/status", "off")
+                except OSError as e:
+                    L(f"   {iedp}/status <- off: {e} (continuing)")
+        L("stopping GDM")
+        sh("systemctl", "stop", "display-manager")
+        stopped.append("display-manager.service")
+        for svc in GPU_SERVICES:
+            if subprocess.run(["systemctl", "is-active", "--quiet", svc]).returncode == 0:
+                sh("systemctl", "stop", svc)
+                stopped.append(svc)
+        if dgpu:
+            wait_free(dgpu)
+        if want == "dgpu":
+            wstate(PENDING, "runtime")
+            try:
+                to_dgpu(fd, igpu, dgpu)
+            except Exception as e:
+                note(f"switch to dGPU FAILED: {e} -> back to iGPU")
+                to_igpu(fd, igpu, dgpu, rebind=False)
+                unlink(PENDING)
+                wstate(TARGET, "igpu")
+                result = "igpu"
+        else:
+            to_igpu(fd, igpu, dgpu, rebind=False)
+    finally:
+        try:
+            wfile("/proc/sys/kernel/printk", printk.split()[0])
+        except OSError:
+            pass
+        mono = int(time.monotonic() * 1e6)           # before GDM starts: a quick login must count
+        if "display-manager.service" in stopped:     # GDM first: login screen as early as possible
+            L("starting GDM")
+            sh("systemctl", "start", "display-manager", check=False)
+        if result == "igpu":
+            rebind_dgpu(dgpu)                        # mutter picks up the dGPU via hotplug
+        for svc in reversed(stopped):
+            if svc != "display-manager.service":
+                sh("systemctl", "start", svc, check=False)
+        dmesg_tail(t0)
+    if result == "igpu":
+        # the iGPU is also what a reboot would give: no confirmation, no reboot
+        stop_watchdog(wd)
+        unlink(PENDING)
+        unlink(OKFILE)
+        note("switch to igpu done")
+        return
+    set_deadline(CONFIRM_TIMEOUT)
+    L(f"panel on {result}. Waiting for a login or 'fw16-mux ok' ({CONFIRM_TIMEOUT} s), otherwise reboot.")
+    while not confirmed(mono):
+        time.sleep(2)
+    stop_watchdog(wd)
+    unlink(PENDING)
+    unlink(OKFILE)
+    note(f"switch to {result} confirmed")
+
+
+def cmd_boot():
+    """fw16-mux.service: restore the stored choice before GDM starts."""
+    want = target()
+    if os.path.exists(PENDING):
+        note(f"the last dGPU switch was never confirmed ({rfile(PENDING)}): falling back to iGPU")
+        wstate(TARGET, "igpu")
+        unlink(PENDING)
+        want = "igpu"
+    if cmdline_override():
+        L("fw16mux=igpu on the kernel command line: this boot stays on the iGPU")
+        want = "igpu"
+    igpu, dgpu = wait_gpus()
+    L(f"boot: choice {want}, iGPU {igpu}, dGPU {dgpu or 'none'}")
+    try:
+        fd = open_ec(want == "dgpu")
+    except (OSError, RuntimeError) as e:
+        remove_udev_rule()
+        if want == "dgpu":
+            note(f"EC not reachable ({e}): panel stays on the iGPU")
+        return
+    b = rd(fd)
+    L(f"EC {desc(b)}")
+    if want == "dgpu":
+        p = dgpu_problem(fd, igpu, dgpu)
+        if p:
+            note(f"dGPU chosen, but {p}: panel stays on the iGPU")
+            want = "igpu"
+    if want == "igpu":
+        if b & GPU_MUX:                               # should not happen after a boot
+            fd = open_ec(True)
+            L("MUX is on the dGPU, restoring iGPU")
+            if shutil.which("plymouth") and subprocess.run(["plymouth", "--ping"]).returncode == 0:
+                sh("plymouth", "quit", check=False)
+            to_igpu(fd, igpu, dgpu)
+        remove_udev_rule()
+        return
+    if b & GPU_MUX and edp_connected(dgpu):
+        L("panel is already on the dGPU")
+        write_udev_rule(dgpu)
+        return
+    wstate(PENDING, f"boot {time.strftime('%Y-%m-%d %H:%M')}")
+    t0 = uptime()
+    wd = start_watchdog(STEP_TIMEOUT)
+    printk = rfile("/proc/sys/kernel/printk", "4")
+    try:
+        wfile("/proc/sys/kernel/printk", "1")
+        if shutil.which("plymouth") and subprocess.run(["plymouth", "--ping"]).returncode == 0:
+            L("quitting Plymouth")
+            sh("plymouth", "quit", check=False)
+        for svc in GPU_SERVICES:
+            if subprocess.run(["systemctl", "is-active", "--quiet", svc]).returncode == 0:
+                sh("systemctl", "stop", svc, check=False)
+        wait_free(dgpu)
+        try:
+            to_dgpu(fd, igpu, dgpu)
+            note("boot: panel on the dGPU (confirmed by login)")
+        except Exception as e:
+            note(f"boot: switch to dGPU FAILED: {e} -> iGPU")
+            to_igpu(fd, igpu, dgpu)
+            unlink(PENDING)
+    finally:
+        stop_watchdog(wd)
+        dmesg_tail(t0)
+        try:
+            wfile("/proc/sys/kernel/printk", printk.split()[0])
+        except OSError:
+            pass
+
+
+def cmd_confirm_wait():
+    """fw16-mux-confirm.service: confirm the boot-time switch by a login."""
+    if not os.path.exists(PENDING) or not rfile(PENDING).startswith(("boot", "Start")):
+        return
+    while os.path.exists(PENDING):
+        if confirmed(0):
+            unlink(PENDING)
+            note("dGPU boot confirmed (login on the panel)")
+            return
+        time.sleep(3)
+
+
+def cmd_ok():
+    os.makedirs(RUN, exist_ok=True)
+    open(OKFILE, "w").close()
+    if unlink(PENDING):
+        note("dGPU switch confirmed with 'ok'")
+    print("ok set.")
+
+
+UNITS = {
+    "fw16-mux.service": f"""[Unit]
+Description=FW16 panel MUX: restore the last chosen GPU
+After=systemd-modules-load.service systemd-udevd.service plymouth-start.service
+Before=display-manager.service gdm.service lactd.service fw16-mux-confirm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={BIN} boot
+TimeoutStartSec=200
+
+[Install]
+WantedBy=graphical.target
+""",
+    "fw16-mux-confirm.service": f"""[Unit]
+Description=FW16 panel MUX: confirm a dGPU boot by login
+After=fw16-mux.service display-manager.service
+
+[Service]
+Type=simple
+ExecStart={BIN} confirm-wait
+
+[Install]
+WantedBy=graphical.target
+""",
+}
+
+POLKIT_POLICY = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="org.fw16mux.switch">
+    <description>Switch the internal panel of the Framework Laptop 16 between iGPU and dGPU</description>
+    <message>Authentication is required to switch the panel GPU</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">{BIN}</annotate>
+  </action>
+</policyconfig>
+"""
+
+TRAY_DESKTOP = f"""[Desktop Entry]
+Type=Application
+Name=FW16 Panel MUX
+Comment=Tray toggle for the Framework Laptop 16 panel MUX (iGPU / dGPU)
+Exec={TRAY_BIN}
+Icon=video-display
+Terminal=false
+Categories=System;Settings;
+X-GNOME-Autostart-enabled=true
+"""
+
+
+def cmd_install():
+    src = os.path.realpath(sys.argv[0])
+    if src != BIN:
+        shutil.copy2(src, BIN)
+        os.chmod(BIN, 0o755)
+    for name, text in UNITS.items():
+        wfile(f"{UNIT_DIR}/{name}", text)
+    os.makedirs(STATE, exist_ok=True)
+    os.chmod(STATE, 0o755)
+    if not os.path.exists(TARGET):
+        wstate(TARGET, "igpu")
+    sh("systemctl", "daemon-reload")
+    sh("systemctl", "enable", *UNITS)
+    print(f"Installed: {BIN}, {', '.join(UNITS)} (enabled). Stored choice: {target()}")
+    tray = os.path.join(os.path.dirname(src), "fw16-mux-tray")
+    if os.path.exists(tray) and os.path.realpath(tray) != TRAY_BIN:
+        shutil.copy2(tray, TRAY_BIN)
+        os.chmod(TRAY_BIN, 0o755)
+    if os.path.exists(TRAY_BIN):
+        os.makedirs(os.path.dirname(POLKIT), exist_ok=True)
+        wfile(POLKIT, POLKIT_POLICY)
+        for p in (AUTOSTART, APPDESKTOP):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            wfile(p, TRAY_DESKTOP)
+        print(f"Tray app installed: {TRAY_BIN} (autostarts at login; start it now with 'fw16-mux-tray &')")
+
+
+def cmd_uninstall():
+    sh("systemctl", "disable", *UNITS, check=False)
+    for name in UNITS:
+        unlink(f"{UNIT_DIR}/{name}")
+    sh("systemctl", "daemon-reload", check=False)
+    remove_udev_rule()
+    for p in (BIN, TRAY_BIN, POLKIT, AUTOSTART, APPDESKTOP):
+        unlink(p)
+    print(f"Removed. The state in {STATE} is kept; from the next boot the panel is on the iGPU.")
+
+
+def main():
+    global _log
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd in ("", "-h", "--help", "help"):
+        print(__doc__)
+        return
+    if cmd == "status":
+        cmd_status()
+        return
+    if os.geteuid() != 0:
+        sys.exit("Needs root (sudo).")
+    _log = open(LOG, "a")
+    if cmd not in ("confirm-wait",):
+        L(f"===== fw16-mux {' '.join(args)} =====")
+    if cmd == "set" and len(args) >= 2:
+        cmd_set(args[1], "--boot" in args[2:])
+    elif cmd == "_switch" and len(args) >= 2:
+        cmd_switch(args[1])
+    elif cmd == "boot":
+        cmd_boot()
+    elif cmd == "confirm-wait":
+        cmd_confirm_wait()
+    elif cmd == "ok":
+        cmd_ok()
+    elif cmd == "install":
+        cmd_install()
+    elif cmd == "uninstall":
+        cmd_uninstall()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

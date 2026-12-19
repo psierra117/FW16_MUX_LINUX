@@ -1,0 +1,6 @@
+__pycache__/
+*.bak*
+*.bak-*
+acpi/
+.claude/
+fw16-mux-rebind-test

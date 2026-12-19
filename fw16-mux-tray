@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psierra117
+"""fw16-mux-tray: tray toggle for fw16-mux (Framework Laptop 16 panel MUX, iGPU / dGPU).
+
+Runs as the normal user. Shows which GPU drives the panel and switches through
+'pkexec fw16-mux set ...' (polkit policy org.fw16mux.switch, installed by 'fw16-mux install').
+Needs GTK 3 and AppIndicator (libayatana-appindicator or libappindicator-gtk3); on GNOME also
+the "AppIndicator and KStatusNotifierItem Support" shell extension.
+"""
+import os, sys, subprocess, shutil, importlib.machinery, importlib.util
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+AppIndicator = None
+for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+    try:
+        gi.require_version(ns, "0.1")
+        AppIndicator = getattr(__import__("gi.repository", fromlist=[ns]), ns)
+        break
+    except (ValueError, ImportError, AttributeError):
+        pass
+if AppIndicator is None:
+    sys.exit("fw16-mux-tray: no AppIndicator library found "
+             "(install libayatana-appindicator or libappindicator-gtk3)")
+
+
+def load_backend():
+    """Import the fw16-mux script (no .py suffix) to reuse its hardware helpers."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(here, "fw16-mux"), "/usr/local/bin/fw16-mux", shutil.which("fw16-mux") or ""):
+        if p and os.path.isfile(p):
+            sys.dont_write_bytecode = True
+            loader = importlib.machinery.SourceFileLoader("fw16mux", p)
+            spec = importlib.util.spec_from_loader("fw16mux", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod, p
+    sys.exit("fw16-mux-tray: fw16-mux not found")
+
+
+mux, MUX_BIN = load_backend()
+NAMES = {"igpu": "iGPU (Radeon 780M)", "dgpu": "dGPU (RX 7700S)"}
+
+
+def panel_gpu():
+    """Which GPU drives the panel right now, read from sysfs (no root needed)."""
+    igpu, dgpu = mux.find_gpus()
+    if dgpu and mux.edp_connected(dgpu):
+        return "dgpu", igpu, dgpu
+    return "igpu", igpu, dgpu
+
+
+def lockdown():
+    lock = mux.rfile("/sys/kernel/security/lockdown")
+    return bool(lock) and "[none]" not in lock
+
+
+class Tray:
+    def __init__(self):
+        self.ind = AppIndicator.Indicator.new("fw16-mux", "video-display-symbolic",
+                                              AppIndicator.IndicatorCategory.HARDWARE)
+        self.ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.ind.set_title("FW16 Panel MUX")
+        self.busy = False
+        self.state = None
+        self.menu = Gtk.Menu()
+        self.ind.set_menu(self.menu)
+        self.refresh()
+        GLib.timeout_add_seconds(5, self.refresh)
+
+    # ----- menu -----
+
+    def item(self, label, cb=None, sensitive=True):
+        it = Gtk.MenuItem(label=label)
+        it.set_sensitive(sensitive and cb is not None)
+        if cb:
+            it.connect("activate", lambda *_: cb())
+        self.menu.append(it)
+        return it
+
+    def sep(self):
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+    def refresh(self):
+        cur, igpu, dgpu = panel_gpu()
+        stored = mux.target()
+        pending = os.path.exists(mux.PENDING)
+        locked = lockdown()
+        state = (cur, stored, pending, locked, bool(dgpu), self.busy)
+        if state == self.state:
+            return True
+        self.state = state
+        self.ind.set_label("dGPU" if cur == "dgpu" else "iGPU", "dGPU")
+        for c in self.menu.get_children():
+            self.menu.remove(c)
+
+        self.item(f"Panel: {NAMES[cur]}", sensitive=False)
+        boot = f"Next boot: {NAMES[stored]}" + ("  (confirmation pending)" if pending else "")
+        self.item(boot, sensitive=False)
+        self.sep()
+        can = bool(dgpu) and not locked and not self.busy
+        other = "igpu" if cur == "dgpu" else "dgpu"
+        self.item(f"Switch to {NAMES[other]} now…", (lambda: self.switch_now(other)) if can else None)
+        nxt = "dgpu" if stored == "igpu" else "igpu"
+        self.item(f"From next boot: use {NAMES[nxt]}", (lambda: self.set_boot(nxt))
+                  if dgpu and not self.busy else None)
+        if not dgpu:
+            self.item("No RX 7700S module found", sensitive=False)
+        if locked:
+            self.item("Kernel lockdown active: switching is blocked", sensitive=False)
+        self.sep()
+        self.item("Status…", self.show_status)
+        self.item("Log…", self.show_log)
+        self.sep()
+        self.item("Quit tray", Gtk.main_quit)
+        self.menu.show_all()
+        return True
+
+    # ----- actions -----
+
+    def ask(self, title, text):
+        d = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK_CANCEL,
+                              text=title)
+        d.format_secondary_text(text)
+        d.set_keep_above(True)
+        r = d.run()
+        d.destroy()
+        return r == Gtk.ResponseType.OK
+
+    def info(self, title, text, mono=False):
+        d = Gtk.Dialog(title=title)
+        d.add_button("Close", Gtk.ResponseType.CLOSE)
+        d.set_default_size(760, 420)
+        sw = Gtk.ScrolledWindow()
+        tv = Gtk.TextView(editable=False, monospace=mono, wrap_mode=Gtk.WrapMode.NONE if mono else Gtk.WrapMode.WORD)
+        tv.get_buffer().set_text(text)
+        sw.add(tv)
+        sw.set_vexpand(True)
+        d.get_content_area().pack_start(sw, True, True, 0)
+        d.show_all()
+        d.run()
+        d.destroy()
+
+    def run_root(self, *args, wait=True):
+        # pkexec only allows the installed path (polkit policy exec.path)
+        cmd = ["pkexec", mux.BIN if os.path.exists(mux.BIN) else MUX_BIN, *args]
+        if not wait:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return 0, ""
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def switch_now(self, want):
+        if not self.ask(f"Switch the panel to the {NAMES[want]}?",
+                        "Your GNOME session will END: save your work first, all open apps are closed.\n\n"
+                        "The panel stays BLACK for 10-20 seconds. Do not press any key and do NOT press "
+                        "the power button (it shuts the laptop down).\n\n"
+                        + (f"Then log in again within {mux.CONFIRM_TIMEOUT // 60} minutes. Otherwise the laptop "
+                           "reboots and stays on the iGPU." if want == "dgpu" else "Then log in again.")):
+            return
+        self.busy = True
+        self.refresh()
+        self.run_root("set", want, wait=False)       # the session ends during the switch
+
+    def set_boot(self, want):
+        rc, out = self.run_root("set", want, "--boot")
+        if rc not in (0, 126):             # 126 = auth dialog dismissed
+            self.info("fw16-mux", out or f"exit {rc}")
+        self.state = None
+        self.refresh()
+
+    def show_status(self):
+        r = subprocess.run([MUX_BIN, "status"], capture_output=True, text=True)
+        self.info("fw16-mux status", (r.stdout + r.stderr).strip() +
+                  "\n\n(EC readout needs root: run 'sudo fw16-mux status' in a terminal.)", mono=True)
+
+    def show_log(self):
+        try:
+            with open(mux.LOG) as f:
+                lines = f.readlines()[-200:]
+        except OSError as e:
+            lines = [f"{mux.LOG}: {e}"]
+        self.info("fw16-mux log", "".join(lines), mono=True)
+
+
+def main():
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        sys.exit("fw16-mux-tray: no graphical session")
+    if not Gtk.init_check(sys.argv)[0]:
+        sys.exit("fw16-mux-tray: cannot open the display")
+    Tray()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
