@@ -12,7 +12,7 @@ KDE Plasma (EXPERIMENTAL, untested): KWin gets KWIN_DRM_DEVICES=<dGPU card>:<iGP
 /run/environment.d and a drop-in for plasma-kwin_wayland.service.
 
 The choice is stored in /var/lib/fw16-mux/target and re-applied at every boot before GDM starts
-(the EC itself resets the MUX to the iGPU on every reboot or power-off).
+(the EC may keep the MUX on the dGPU across a warm reboot; the boot service handles both cases).
 Without an RX 7700S (or without access to the EC) the panel always stays on the iGPU.
 
 Safety:
@@ -347,6 +347,19 @@ def clear_primary():
     remove_kwin_hint()
 
 
+def keep_gnome_extensions():
+    """GNOME Shell creates /run/user/<uid>/gnome-shell-disable-extensions at startup and removes it
+    about 60 s later. If the shell fails while the file exists (e.g. it is SIGKILLed because it does
+    not exit within 5 s when we stop the display manager), org.gnome.Shell-disable-extensions.service
+    sets disable-user-extensions=true. Removing the flag before we end the session prevents that."""
+    for f in glob.glob("/run/user/*/gnome-shell-disable-extensions"):
+        try:
+            os.unlink(f)
+            L(f"   removed {f} (keeps GNOME extensions enabled)")
+        except OSError as e:
+            L(f"   {f}: {e} (continuing)")
+
+
 def display_manager():
     """Name of the display manager unit, e.g. gdm or sddm ('' if unknown)."""
     t = os.path.realpath("/etc/systemd/system/display-manager.service")
@@ -383,6 +396,11 @@ def to_dgpu(fd, igpu, dgpu):
     L("   unbinding dGPU")
     wfile(f"{DRV}/unbind", dgpu)
     time.sleep(0.5)
+    if rd(fd) & GPU_MUX:
+        # Left on the dGPU from before a warm reboot: the dGPU then does not detect the panel
+        # after the bind. Go through the iGPU first, so the panel sees a real switch.
+        L(f"   MUX already on the dGPU, cycling through the iGPU: EC {desc(mux(fd, False))}")
+        time.sleep(1.5)                              # eDP T12 (power cycle) >= 500 ms
     L(f"   MUX to dGPU: EC {desc(mux(fd, True))}")
     time.sleep(0.5)
     L("   binding dGPU")
@@ -685,6 +703,7 @@ def cmd_switch(want):
                     wfile(f"{iedp}/status", "off")
                 except OSError as e:
                     L(f"   {iedp}/status <- off: {e} (continuing)")
+        keep_gnome_extensions()
         L(f"stopping the display manager ({display_manager() or '?'})")
         sh("systemctl", "stop", "display-manager")
         stopped.append("display-manager.service")
@@ -766,7 +785,7 @@ def cmd_boot():
             note(f"dGPU chosen, but {p}: panel stays on the iGPU")
             want = "igpu"
     if want == "igpu":
-        if b & GPU_MUX:                               # should not happen after a boot
+        if b & GPU_MUX:                               # left on the dGPU from before a warm reboot
             fd = open_ec(True)
             L("MUX is on the dGPU, restoring iGPU")
             if shutil.which("plymouth") and subprocess.run(["plymouth", "--ping"]).returncode == 0:

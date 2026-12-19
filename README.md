@@ -10,8 +10,9 @@ Switch". On Linux, amdgpu and vga_switcheroo cannot do it yet.
 > **Warning: experimental.** This writes to the embedded controller and unbinds a GPU
 > from its driver while the system runs. It was developed and tested on one machine.
 > Bugs in earlier versions hung the display and needed a hard reset. Use it at your own
-> risk. The EC sets the MUX back to the iGPU on every reboot, so a reboot always gets you
-> a working panel back.
+> risk. A warm reboot can leave the MUX on the dGPU. The boot service then switches it
+> again, or back to the iGPU if that fails or `fw16mux=igpu` is set. Uninstall with
+> `sudo fw16-mux set igpu` first, so the panel is not left on the dGPU.
 
 ## Requirements
 
@@ -90,8 +91,9 @@ power button shuts the laptop down. The login screen appears afterwards.
   confirmed within 5 minutes, the tool syncs and reboots through SysRq.
 - **Escape hatch:** add `fw16mux=igpu` to the kernel command line in your boot loader menu.
   That boot stays on the iGPU.
-- The choice persists in `/var/lib/fw16-mux/target`. The EC resets the MUX to the iGPU
-  at every power cycle, and `fw16-mux.service` switches it again before the display manager starts.
+- The choice persists in `/var/lib/fw16-mux/target`. The MUX can stay on the dGPU
+  across a warm reboot. `fw16-mux.service` re-applies the choice before the display manager starts.
+  If the MUX is still on the dGPU from before, it goes through the iGPU first, so the dGPU detects the panel.
 
 ## How it works
 
