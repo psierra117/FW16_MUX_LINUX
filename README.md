@@ -82,6 +82,11 @@ sudo fw16-mux report > report.txt  # diagnostics for a bug report
 During a switch **the panel is black for 10-20 seconds**. Don't press anything. The
 power button shuts the laptop down. The login screen appears afterwards.
 
+**Booting with the dGPU chosen takes longer.** The boot service does the same switch before
+the login screen starts, so the panel stays black for about 12 seconds longer than
+a normal boot. That is expected. Most of the time goes into re-initializing the RX 7700S
+after the MUX switch. Don't press the power button while you wait.
+
 ## Safety net
 
 - **Confirmation:** every switch to the dGPU counts only after a graphical login on the
@@ -261,8 +266,8 @@ exist yet.
 | Desktop | GNOME Shell 51.2, Mutter 51.2, GDM 51.2, Wayland |
 | Python | 3.14 |
 
-Tested to work: switching iGPU → dGPU and back without a reboot, the choice persisting
-across reboots, and suspend/resume with the panel on the dGPU. Tested blocked as
+Tested to work: switching iGPU → dGPU and back several times without a reboot, the choice
+persisting across cold and warm reboots, and suspend/resume with the panel on the dGPU. Tested blocked as
 designed: booting the CachyOS EAC kernel (lockdown) with dGPU chosen (stays on the iGPU,
 choice kept).
 
