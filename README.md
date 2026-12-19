@@ -224,8 +224,15 @@ The tray shows "Kernel lockdown active: switching is blocked". The RX 7700S stil
 there for PRIME render offload (`DRI_PRIME=1`, or "Launch using Discrete Graphics Card"
 in GNOME). Only the output goes through the iGPU.
 
-Example: CachyOS' anti-cheat kernel (`linux-cachyos-eac`) forces lockdown at build time,
-so the MUX cannot be switched on it. Keep a second kernel without lockdown for MUX use.
+**Tested example: the CachyOS EAC kernel.** CachyOS' anti-cheat kernel
+(`linux-cachyos-eac` 7.3.9) was tested as the lockdown case. It sets `lockdown=integrity` on
+its command line and also forces it at build time (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`),
+together with `CONFIG_MODULE_SIG_FORCE=y` and without `CONFIG_INTEGRITY_MACHINE_KEYRING`.
+Booted with the dGPU chosen, the boot service logged
+`EC not reachable (kernel lockdown is active …): panel stays on the iGPU`. The panel stayed
+on the iGPU, the choice stayed `dgpu`, and the next boot of the normal `linux-cachyos`
+kernel switched to the dGPU again. So keep a second kernel without lockdown for MUX use,
+and use PRIME offload on the EAC kernel.
 
 **Why there is no kernel module for lockdown systems:** a module could call the firmware
 method `\_SB.MUX1.DMCF` instead of using `/dev/port`, and that is allowed under lockdown.
@@ -248,12 +255,14 @@ exist yet.
 | Hardware | Framework Laptop 16 (AMD Ryzen 7040 Series), RX 7700S graphics module |
 | BIOS | 04.05 |
 | Kernel | 7.3.9 (CachyOS `linux-cachyos`), Secure Boot on, lockdown `[none]` |
+| Lockdown case | 7.3.9 (CachyOS `linux-cachyos-eac`), lockdown `[integrity]`: blocked as designed |
 | Desktop | GNOME Shell 51.2, Mutter 51.2, GDM 51.2, Wayland |
 | Python | 3.14 |
 
 Tested to work: switching iGPU → dGPU and back without a reboot, the choice persisting
 across reboots, and suspend/resume with the panel on the dGPU. Tested blocked as
-designed: booting a lockdown kernel with dGPU chosen (stays on the iGPU, choice kept).
+designed: booting the CachyOS EAC kernel (lockdown) with dGPU chosen (stays on the iGPU,
+choice kept).
 
 Reports from other machines, BIOS versions and desktops are welcome.
 
